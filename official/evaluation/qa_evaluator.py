@@ -97,8 +97,60 @@ def set_overlap_score(pred: str, q: Dict) -> Optional[float]:
     return len(found & gold) / max(len(found), len(gold), 1)
 
 
+def _continuation_words(text: str) -> List[str]:
+    """Words of a continuation answer: drop a code fence and a repeated 'Continuation:' label,
+    then split on whitespace (so line breaks and indentation do not matter)."""
+    import re as _re
+    t = text.strip()
+    t = _re.sub(r'^```[\w+-]*\n?|\n?```\s*$', '', t)
+    t = _re.sub(r'^\s*(Continuation|Final answer)\s*:\s*', '', t, flags=_re.I)
+    return t.split()
+
+
+def _strip_excerpt_repeat(p: List[str], prefix: str) -> List[str]:
+    """Drop a leading ellipsis and a leading restatement of the excerpt's end (the model sometimes
+    repeats the last sentence before continuing; that is not a recall error)."""
+    while p and p[0] in ('...', '…'):
+        p = p[1:]
+    pw = prefix.split()
+    for k in range(min(len(p), len(pw), 60), 2, -1):
+        if p[:k] == pw[-k:]:
+            return p[k:]
+    return p
+
+
+def continuation_score(pred: str, gold: str, prefix: str = '') -> float:
+    """Share of the gold continuation's words that the answer reproduces in order (word-level
+    LCS / gold words, i.e. ROUGE-L recall), exact and case-sensitive. 1.0 = every word, in order."""
+    g = _continuation_words(gold)
+    p = _strip_excerpt_repeat(_continuation_words(pred), prefix)[:len(g) + 40]
+    if not g:
+        return 0.0
+    prev = [0] * (len(p) + 1)
+    for gw in g:
+        cur = [0]
+        for j, pw in enumerate(p):
+            cur.append(prev[j] + 1 if gw == pw else max(prev[j + 1], cur[j]))
+        prev = cur
+    return prev[-1] / len(g)
+
+
+def continuation_prefix_words(pred: str, gold: str, prefix: str = '') -> int:
+    """Words of the gold continuation reproduced exactly before the first mistake."""
+    n = 0
+    for a, b in zip(_strip_excerpt_repeat(_continuation_words(pred), prefix), _continuation_words(gold)):
+        if a != b:
+            break
+        n += 1
+    return n
+
+
 def score_ruler_question(pred: str, q: Dict) -> float:
     """Pick the metric: exact set match for the chain family, substring for RULER."""
+    if q.get('qtype') == 'continue':          # document reconstruction (contin* datasets)
+        import re as _re
+        return continuation_score(pred, (q.get('ruler_outputs') or [''])[0],
+                                  _re.split(r'(?:Excerpt|Opening):\n', q.get('question', ''), maxsplit=1)[-1])
     if q.get('qtype') in LOGIC_ITEM_QTYPES:  # ProofWriter list / copy questions
         return logic_item_score(pred, q)
     refs = q.get('ruler_outputs', [])
@@ -217,7 +269,73 @@ def _question_instruction(plan: "_CotPlan", question: Dict) -> str:
     """Line appended to the question: the mode's reasoning instruction when there is a
     reasoning turn, else this question's answer format (== _NO_COT_INSTRUCTION for
     chain questions)."""
+    if plan.prompt_mode == 'think':     # native thinking: the model reasons inside its own <think>
+        return "\n\n" + _answer_format(question)   # block, so the question carries the answer format
     return plan.instruction if plan.has_turn else "\n\n" + _answer_format(question)
+
+
+# --- Native thinking (AM_COT_PROMPT=think), 1x / vLLM path only (added 2026-11-10) -----------
+# For thinking models (Qwen3 hybrids with enable_thinking=True, Qwen3-*-Thinking-2507). Stage 1
+# decodes the model's own <think> block up to AM_COT_CEILING and stops at "</think>"; stage 2
+# continues the SAME assistant turn after the closed block (closed by hand when the ceiling cut it)
+# and decodes the answer. The other modes keep their prompts byte-identical.
+def _set_thinking(formatted: str, think: bool) -> str:
+    """No-think for a model whose template always opens a <think> block (Qwen3-*-Thinking-2507 ends
+    its generation prompt with '<think>\\n'): close it empty, as the Qwen3 hybrids'
+    enable_thinking=False writes it. Every other prompt is returned unchanged."""
+    if not think and formatted.rstrip().endswith('<think>'):
+        formatted = formatted.rstrip() + '\n\n</think>\n\n'
+    return formatted
+
+
+def _close_think(reasoning: str) -> str:
+    """Stage-1 text of a native thinking run, closed: ends with '</think>' plus a blank line."""
+    r = reasoning.rstrip()
+    if not r.endswith('</think>'):
+        r += '\n</think>'          # the ceiling cut the thinking
+    return r + '\n\n'
+
+
+def _sampling(gen_params: Dict, stage: str) -> Dict:
+    """Sampling for a decode stage. AM_TEMP / AM_TOP_P / AM_TOP_K override the model's own
+    generation_config. AM_ANSWER_GREEDY=1 makes the scored answer stage greedy (verbatim recall);
+    the reasoning stage keeps sampling."""
+    import os
+    p = dict(gen_params)
+    for k, env, cast in (('temperature', 'AM_TEMP', float), ('top_p', 'AM_TOP_P', float),
+                         ('top_k', 'AM_TOP_K', int)):
+        if os.environ.get(env, '').strip():
+            p[k] = cast(os.environ[env])
+    if stage == 'answer' and os.environ.get('AM_ANSWER_GREEDY', '0') == '1':
+        p.update(temperature=0.0, top_k=-1, top_p=1.0)
+    if stage == 'reason' and _cot_greedy():
+        p.update(temperature=0.0, top_k=-1, top_p=1.0)
+    return p
+
+
+def _sampling_overrides() -> Dict:
+    """Only the AM_TEMP / AM_TOP_P / AM_TOP_K values that are set, as keyword arguments for
+    generate_with_compacted_cache_batch (which otherwise reads the model's generation_config), so the
+    compressed path samples the same way as the 1x vLLM path. Empty when none is set: unchanged."""
+    import os
+    out = {}
+    for k, env, cast in (('temperature', 'AM_TEMP', float), ('top_p', 'AM_TOP_P', float),
+                         ('top_k', 'AM_TOP_K', int)):
+        if os.environ.get(env, '').strip():
+            out[k] = cast(os.environ[env])
+    return out
+
+
+def _answer_greedy() -> bool:
+    import os
+    return os.environ.get('AM_ANSWER_GREEDY', '0') == '1'
+
+
+def _cot_greedy() -> bool:
+    """AM_COT_GREEDY=1 (2026-11-10): the reasoning stage is decoded greedily too. Default 0 keeps
+    the sampled reasoning of every earlier run."""
+    import os
+    return os.environ.get('AM_COT_GREEDY', '0') == '1'
 
 # --- Method A: prompt modes (no hard cap) ----------------------------------
 # "Trading Memory for Compute", budget-forcing revision. Rather than truncate the
@@ -231,6 +349,7 @@ def _question_instruction(plan: "_CotPlan", question: Dict) -> str:
 # per-question budget estimation (we fix a few modes and measure each).
 #
 #   AM_COT_PROMPT   '' (legacy fixed-cap) | immediate | brief | moderate | long
+#                   | rebuild (paragraph reconstruction, 2026-11-10) | think (native, see below)
 #   AM_COT_CEILING  safety cap for the reasoning stage under a prompt mode; a guard
 #                   against runaways, NOT a budget (default 2048)
 #   AM_COT_CEILING_BRIEF  lower guard for brief mode only (default 128; min with the above)
@@ -251,6 +370,90 @@ _PROMPT_MODE_INSTRUCTION = {
         "\n\nThink step by step for as long as you need, working directly from the "
         "text. Do not restate the question or the rules, and do not give the final "
         "answer yet."
+    ),
+    # Reconstruction CoT (2026-11-10), the one prompt for the paragraph-rebuild run. In the contin8k
+    # run "long" turned into a free-running draft of the continuation that kept copying past the
+    # target to the ceiling; this asks for that draft directly, anchored first and bounded at the
+    # paragraph's end, plus one self-check pass.
+    # Rebuild + rules (2026-11-11, contin_seq8k): the rebuild prompt with one added sentence, so that a
+    # paragraph's rule-generated numbers are worked out instead of recalled ("as exactly as you remember
+    # it" alone invites recall, and a recall failure would then read as a compression failure).
+    "rebuildrule": (
+        "\n\nWork out the missing text before answering. First, find where the opening appears in "
+        "the document: what comes just before it and what this part is about. Then write out the "
+        "rest of the paragraph as exactly as you remember it, stopping where the paragraph ends. "
+        "If the paragraph states a rule for a list of numbers, work out each number from the rule, "
+        "step by step. "
+        "Finally, read your draft back and fix any word you think is wrong. Do not give the final "
+        "answer yet."
+    ),
+    # Rule first, then recompute (2026-11-12, second contin_seq8k pass). With "rebuildrule" the CoT
+    # mostly re-listed the numbers it remembered even when the rule had survived (PPL), and when it
+    # recalled a wrong rule it recomputed and overwrote correct numbers. This one makes the rule
+    # sentence a mandatory first step, makes the recomputed list win over a remembered one, and
+    # warns that the document may be imperfectly remembered. Generic text, identical for every
+    # window; no rule or number of any paragraph appears in it.
+    "rebuildrule2": (
+        "\n\nWork out the missing text before answering. The document may be imperfectly "
+        "remembered, so be careful. First, find where the opening appears in the document: what "
+        "comes just before it and what this part is about. If the paragraph states a rule for a "
+        "list of numbers, write that rule sentence exactly as you remember it, with its starting "
+        "number. Then recompute every number of the list from that rule, one by one, using as many "
+        "steps as you need; the recomputed list is the one to use, not a list you remember. If you "
+        "cannot recall a rule, write out the rest of the paragraph as exactly as you remember it. "
+        "Finally, read your draft back and fix any word you think is wrong. Do not give the final "
+        "answer yet."
+    ),
+    # rebuildrule3 (2026-11-12): rebuildrule2 traces wrote the rule sentence verbatim, and the document's
+    # list follows that sentence's colon, so the model copied the remembered list instead of computing
+    # (4B AM-R 32x: right rule stated on 159 of 273 fixable windows, computed on 59). Here the rule is
+    # written as short notes, never as the document's sentence, and every number is a written calculation.
+    "rebuildrule3": (
+        "\n\nWork out the missing text before answering. The document may be imperfectly "
+        "remembered, so be careful. First, find where the opening appears in the document: what "
+        "comes just before it and what this part is about. If the paragraph states a rule for a "
+        "list of numbers, do not write the paragraph's sentence or its list yet. Instead, note in "
+        "a few words the starting number and the operation the rule applies. Then build the list "
+        "yourself: begin with the starting number and get each next number by applying the "
+        "operation to the previous one, writing every step as a calculation with its result, one "
+        "line per number, until the list is as long as the paragraph's. Only numbers you "
+        "calculated count, never a list you remember. If you cannot recall a rule, write out the "
+        "rest of the paragraph as exactly as you remember it. Finally, write the rest of the "
+        "paragraph, using the calculated numbers for its list, and fix any word you think is "
+        "wrong. Do not give the final answer yet."
+    ),
+    "rebuild": (
+        "\n\nWork out the missing text before answering. First, find where the opening appears in "
+        "the document: what comes just before it and what this part is about. Then write out the "
+        "rest of the paragraph as exactly as you remember it, stopping where the paragraph ends. "
+        "Finally, read your draft back and fix any word you think is wrong. Do not give the final "
+        "answer yet."
+    ),
+    # Anchored copy (2026-11-10, second paragraph-rebuild pass). The rebuild traces showed the final
+    # answer copies the draft (94-99% of its words), the self-check never fixed a word, and the
+    # "find where" step was skipped or only named the section. This one recalls the sentence before
+    # the opening (a run-up from the document) and then copies forward, with no self-check pass.
+    # Run with AM_COT_GREEDY=1 so the draft is decoded the same way as the greedy answer.
+    "anchor": (
+        "\n\nWork out the missing text before answering. First, quote the sentence that comes right "
+        "before the opening in the document. Then copy the opening and continue it word for word, "
+        "exactly as it appears in the document, up to the end of the paragraph. Do not give the final "
+        "answer yet."
+    ),
+    # Answer first, then fix (2026-11-10, third pass). The anchor run showed the model cannot quote
+    # the sentence BEFORE the opening (it quotes the opening, a wrong line, or the gold itself). Here
+    # step 1 is the direct continuation (greedy, so close to the no-CoT answer) and step 2 lists
+    # concrete names / numbers / phrases step 1 missed; the list sits in the uncompressed suffix
+    # where the answer stage can use it. Run with AM_COT_GREEDY=1.
+    # Aimed at the no-CoT failures at 8x/16x (2026-11-10): KVZ-R answers often skip the paragraph's
+    # first sentence (12-23 words) or start in the wrong place; AM answers paraphrase (content kept,
+    # exact names / numbers / phrases lost).
+    "draftfix": (
+        "\n\nWork out the missing text before answering, in two steps. Step 1: write the sentence that "
+        "comes immediately after the opening, then continue word for word, exactly as it appears in the "
+        "document, to the end of the paragraph. Step 2: compare your Step 1 text with the document and "
+        "write down what to fix: a sentence you skipped right after the opening, and any names, numbers "
+        "or exact phrases you left out or changed. Do not give the final answer yet."
     ),
 }
 
@@ -577,6 +780,9 @@ class QAEvaluator:
             _plan = None
             if is_ruler_eval:
                 _plan = _cot_plan(batch_questions[0])
+                if _plan.prompt_mode == 'think':
+                    raise NotImplementedError("AM_COT_PROMPT=think (native thinking) runs on the 1x / "
+                                              "vLLM path only; compressed caches use immediate/long")
                 # Ask for reasoning only when there is a turn to spend on it.
                 _q_contents = [
                     q['question'] + _question_instruction(_plan, q)
@@ -653,6 +859,8 @@ class QAEvaluator:
                     compacted_cache=compacted_cache_gpu,
                     max_new_tokens=_plan.stage1_cap,
                     original_seq_len=seq_len,
+                    greedy=_cot_greedy(),
+                    **_sampling_overrides(),
                 )
             _t_reason = time.time() - _t_reason0
             _reasoning_tokens = [
@@ -682,6 +890,8 @@ class QAEvaluator:
                 compacted_cache=compacted_cache_gpu,
                 max_new_tokens=batch_max_new_tokens,
                 original_seq_len=seq_len,
+                greedy=_answer_greedy(),
+                **_sampling_overrides(),
             )
             _t_answer = time.time() - _t_answer0
             try:
@@ -796,6 +1006,8 @@ class QAEvaluator:
                         'cot_label': _plan.label,
                         'reasoning_text': _reasonings[i],
                         'reasoning_tokens': _reasoning_tokens[i],
+                        'answer_decoding': 'greedy' if _answer_greedy() else 'sampled',
+                        'cot_decoding': 'greedy' if _cot_greedy() else 'sampled',
                         # footprint: prefix cache, and prefix + everything decoded
                         # after it (prompt, reasoning, suffix, answer)
                         'prefix_cache_elems': _prefix_elems,
@@ -1473,13 +1685,16 @@ class QAEvaluator:
                             question_text = q['question']
                             if is_ruler_eval:
                                 question_text = question_text + _question_instruction(_plan, q)
+                                _think = _plan.prompt_mode == 'think'
                                 question_formatted = format_question(
                                     self.tokenizer,
                                     question_text,
                                     options=None,
-                                    model_name=self.model_name, enable_thinking=False,
-                                    answer_prefix=q.get('answer_prefix', ''),
+                                    model_name=self.model_name, enable_thinking=_think,
+                                    answer_prefix='',
                                 )
+                                question_formatted = _set_thinking(
+                                    question_formatted, _think) + q.get('answer_prefix', '')
                             elif is_qasper_eval:
                                 question_formatted = format_question(
                                     self.tokenizer,
@@ -1521,13 +1736,16 @@ class QAEvaluator:
                                 int(q.get('cot_fill_tokens', _plan.fill_tokens)),
                                 _plan.filler_unit) for q in batch_questions]
                         else:
+                            _rp = _sampling(gen_params, 'reason')
                             _reasonings = generate_with_vllm_batch(
                                 vllm_model=self.vllm_model,
                                 full_prompts=prompts,
                                 max_new_tokens=_plan.stage1_cap,
-                                temperature=gen_params['temperature'],
-                                top_k=gen_params['top_k'],
-                                top_p=gen_params['top_p'],
+                                temperature=_rp['temperature'],
+                                top_k=_rp['top_k'],
+                                top_p=_rp['top_p'],
+                                **({'stop': ['</think>'], 'strip': False}
+                                   if _plan.prompt_mode == 'think' else {}),
                             )
                         _t_reason = time.time() - _t_reason0
                         _reasoning_tokens = [
@@ -1536,6 +1754,10 @@ class QAEvaluator:
                         ]
                         if not _plan.has_turn:
                             prompts = [pp + sfx for pp, sfx in zip(prompts, _suffixes)]
+                        elif _plan.prompt_mode == 'think':
+                            # same assistant turn: prompt + <think>...</think> + answer suffix
+                            prompts = [pp + _close_think(r) + sfx.lstrip('\n')
+                                       for pp, r, sfx in zip(prompts, _reasonings, _suffixes)]
                         else:
                             prompts = [
                                 context_for_generation + _force_answer_prompt(
@@ -1550,13 +1772,14 @@ class QAEvaluator:
                                   f"cap={_plan.stage1_cap} used={_reasoning_tokens}")
 
                         _t_answer0 = time.time()
+                        _ap = _sampling(gen_params, 'answer')
                         answers = generate_with_vllm_batch(
                             vllm_model=self.vllm_model,
                             full_prompts=prompts,
                             max_new_tokens=batch_max_new_tokens,
-                            temperature=gen_params['temperature'],
-                            top_k=gen_params['top_k'],
-                            top_p=gen_params['top_p'],
+                            temperature=_ap['temperature'],
+                            top_k=_ap['top_k'],
+                            top_p=_ap['top_p'],
                         )
                         _t_answer = time.time() - _t_answer0
                         gen_time = time.time() - gen_start
@@ -1603,6 +1826,8 @@ class QAEvaluator:
                                     'cot_label': _plan.label,
                                     'reasoning_text': _reasonings[i],
                                     'reasoning_tokens': _reasoning_tokens[i],
+                        'answer_decoding': 'greedy' if _answer_greedy() else 'sampled',
+                        'cot_decoding': 'greedy' if _cot_greedy() else 'sampled',
                                     'prefix_cache_elems': _prefix_elems,
                                     'suffix_tokens': _prompt_tokens_i + num_gen_tokens,
                                     'peak_total_elems': _prefix_elems
@@ -1955,6 +2180,15 @@ class QAEvaluator:
                 if _lead is None:
                     _lead = ': **'
                 qf = qf + _lead
+                if q.get('qtype') == 'continue':
+                    # Document reconstruction: score the true continuation from exactly the prompt
+                    # the immediate-mode answer is generated from (question + answer-format line,
+                    # then the forced-answer suffix "\nContinuation:"), not the UUID lead-in above.
+                    qf = format_question(
+                        self.tokenizer, q['question'] + "\n\n" + _answer_format(q), options=None,
+                        model_name=self.model_name, enable_thinking=False,
+                        answer_prefix=q.get('answer_prefix', ''),
+                    ) + q.get('forced_answer_suffix', '')
 
                 am = compute_gold_perplexity_on_cache_verbose(
                     self.model, self.tokenizer, compacted_cache, qf, gold_str,
@@ -3433,6 +3667,11 @@ class QAEvaluator:
                 'query_config': query_config_dict,
                 'compute_stats': compute_stats,
                 'compute_perplexity': compute_perplexity,
+                # CoT / decoding settings come from AM_* environment variables (run_chain.sh);
+                # recorded so a result file says how it was produced (2026-11-10)
+                'decoding': {k: __import__('os').environ.get(k, '') for k in (
+                    'AM_COT_PROMPT', 'AM_COT_MODE', 'AM_COT_CEILING', 'AM_COT_BUDGET',
+                    'AM_ANSWER_GREEDY', 'AM_COT_GREEDY', 'AM_TEMP', 'AM_TOP_P', 'AM_TOP_K')},
             },
             'results': all_results
         }

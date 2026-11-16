@@ -46,3 +46,13 @@ hf_cache/
 
 # generated chain datasets — rebuild with experiments/make_chain_data.py (deterministic)
 official/data/chain/*.jsonl
+
+# --- reconstruction datasets: raw downloads and built files stay out of git (third-party text; every builder in
+#     experiments/make_*_data.py is deterministic) ---
+official/data/longbenchv2/
+official/data/contin/
+
+# --- macOS / backups ---
+.DS_Store
+._*
+*.bak_*

@@ -60,6 +60,10 @@ export VLLM_CACHE_ROOT="${JOBTMP}/vllm"
 export TORCHINDUCTOR_CACHE_DIR="${JOBTMP}/inductor"
 export XDG_CACHE_HOME="${JOBTMP}/.cache"
 export MPLCONFIGDIR="${JOBTMP}/mpl"
+# $HOME is near its 30k-file quota (2026-11-10: 29.4k, mostly ~/.conda): keep CUDA's JIT cache and
+# vLLM's usage-stats file out of it
+export CUDA_CACHE_PATH="${JOBTMP}/nv"
+export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
 mkdir -p "$TMPDIR" "$TRITON_CACHE_DIR" "$VLLM_CACHE_ROOT" "$TORCHINDUCTOR_CACHE_DIR" \
          "$XDG_CACHE_HOME" "$MPLCONFIGDIR"
 # The per-job cache is scratch space, not a result; drop it when the job exits.
@@ -80,6 +84,11 @@ set +e
 if [ "${RUN:-}" = "verify_kvzip" ]; then
   # One-off check of the KVzip port against an eager-attention reference (no results/).
   (cd official && python -u ../experiments/verify_kvzip.py "${N:-3}")
+elif [ "${RUN:-}" = "seq_calib" ]; then
+  # Step-difficulty calibration for the sequence paragraphs (2026-11-11): rule given, no document.
+  for m in ${CALIB_MODELS:-Qwen/Qwen3-4B-Instruct-2507 Qwen/Qwen3-14B}; do
+    python -u experiments/seq_calib.py --model "$m" --out results/seq_calib --n "${N:-50}" || exit 1
+  done
 else
   bash experiments/run_chain.sh
 fi
@@ -92,11 +101,12 @@ printf '\n=== done: rc=%d, %dh %dm %ds ===\n' "$rc" \
 
 GPUNAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | tr ' ' '_')"
 # Trailing columns (outroot, query config, prompt mode, method) were added 2026-09-28;
-# the label column alone cannot tell prompt modes or query sets apart.
-printf 'chain\t%s\t%s_%s_cot%s_%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\n' \
+# the label column alone cannot tell prompt modes or query sets apart. Model added 2026-11-10.
+printf 'chain\t%s\t%s_%s_cot%s_%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n' \
   "${SLURM_JOB_ID:-local}" "${TASK:-d}" "${TARGET_SIZE:-d}" "${COT_BUDGET:-0}" \
   "${COT_MODE:-reason}" "${GPUNAME:-unknown}" "$elapsed" "$rc" "$(date -Iseconds)" \
   "${OUTROOT:-chain}" "${QUERY_CONFIG:-repeat}" "${COT_PROMPT:-none}" "${METHOD:-am}" \
+  "${MODEL:-Qwen/Qwen3-4B-Instruct-2507}" \
   >> results/timings.tsv
 
 exit $rc

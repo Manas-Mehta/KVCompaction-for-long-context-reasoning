@@ -659,9 +659,15 @@ def generate_with_vllm_batch(
     temperature: Optional[float] = None,
     top_k: Optional[int] = None,
     top_p: Optional[float] = None,
+    stop: Optional[List[str]] = None,
+    strip: bool = True,
 ) -> List[str]:
     """
     Generate text using vLLM for efficient batch inference.
+
+    stop / strip (added 2026-11-10 for native thinking): stop strings are kept in the output
+    (e.g. a thinking stage stops at and keeps "</think>"); strip=False returns the text as
+    generated, so it can be concatenated back onto the prompt exactly.
 
     This is the recommended method for generating with full context as vLLM
     handles memory more efficiently than HuggingFace for long sequences.
@@ -702,11 +708,13 @@ def generate_with_vllm_batch(
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
+        **({'stop': list(stop), 'include_stop_str_in_output': True} if stop else {}),
     )
 
     outputs = vllm_model.generate(full_prompts, sampling_params)
 
     # Extract generated text from each output
-    answer_texts = [output.outputs[0].text.strip() for output in outputs]
+    answer_texts = [output.outputs[0].text.strip() if strip else output.outputs[0].text
+                    for output in outputs]
 
     return answer_texts
