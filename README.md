@@ -4,9 +4,20 @@ Experiments on **Attention Matching (AM)** for fast KV-cache compaction, extendi
 [Fast KV Compaction via Attention Matching](https://arxiv.org/abs/2602.16284)
 (Zweiger, Fu, Guo, Kim — ICML 2026).
 
-Primary focus: **RULER** tasks (especially `niah_multikey_3`) across newer model
-families, and understanding *why* AM degrades on retrieval-style tasks while
-holding up on aggregation tasks (CWE/FWE).
+Model: Qwen3-4B-Instruct-2507 unless noted. Compression methods: AM with repeat-prefill
+queries (AM-R), AM with self-study queries (AM-SS), and the original KVzip ported into this
+repo (KVZ-R, `official/compaction/compaction_methods/kvzip.py`).
+
+## Project phases
+
+| Phase | Question | Main branch |
+| --- | --- | --- |
+| A (done) | Why AM collapses on RULER UUID needles at 16×: damage is spread over the document, and only needle-span damage predicts failure | `repeat-prefill-loss`, `gold-perplexity-experiment` |
+| B (done) | How much CoT recovers from a compressed cache: variable chains, a combined RULER-style task, KVzip vs AM | `cot-compression-phase1` |
+| C (done) | Recoverability as the evaluation: rebuild text from the compressed cache (LongBench v2 continuation, paragraph text, rule + number sequences) | `context-reconstruction` |
+| D (next) | Direction 1: tokens vs layers vs KVzip at the same budget, with and without CoT (Qwen3-4B, Gemma 4). Direction 2: RestoreKV restore-token count and an autoregressive restore cache | — |
+
+`main` lags behind; the newest work is on `context-reconstruction`.
 
 ## Layout
 
